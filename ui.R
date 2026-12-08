@@ -139,11 +139,11 @@ ui <- fluidPage(
                           tabsetPanel(
                             tabPanel("Plots", # QC plots displayed here
                                      conditionalPanel(condition = "input.qc_choice == 'Bead Count'", # plots only displayed when bead count QC is selected
-                                                      
-                                                      tabPanel("Bead Count Plate Plot", plotOutput("plateplot") %>% withSpinner()), # 96-well bead count plot displayed here
-                                                      tabPanel("QC Plot", plotlyOutput("qcplot") %>% withSpinner())), # bead count fluctuation plot displayed here
+                                                      tabsetPanel(id = "bc_plot_tabs",
+                                                                 tabPanel("Bead Count Plate Plot", uiOutput("bead_plate_tabs")),
+                                                                  tabPanel("QC Plot", uiOutput("qc_plot_tabs")))),
                                      conditionalPanel(condition = "input.qc_choice == 'MFI'", # plots only displayed when MFI QC is selected
-                                                      tabPanel("MFI Plate Plot", plotOutput("plateplot_mfi") %>% withSpinner()))), # 96-well MFI plot displayed here
+                                                     uiOutput("mfi_plate_tabs"))),
                             
                             tabPanel("Plate-Antigen Repeats Summary ",
                                      conditionalPanel(condition = "input.qc_choice == 'Bead Count'", # summary table only displayed when bead count QC is selected
@@ -255,7 +255,7 @@ ui <- fluidPage(
                                        downloadButton("bqcplots", "Download bead QC plots"))),
                                    mainPanel())), 
                         
-                        tabPanel("Bead Count Plate Plots", # this lets users download high resolution bead count 96-well plate plots for each plate faceted by antigen/antibody
+                        tabPanel("Bead Count Plate Plots", # this lets users download high resolution bead count 384-well plate plots for each plate faceted by antigen/antibody
                                  sidebarLayout(
                                    sidebarPanel(
                                      verticalLayout(
@@ -263,7 +263,7 @@ ui <- fluidPage(
                                        downloadButton("plateplotsaver", "Download bead count plate plots"))),
                                    mainPanel())), 
                         
-                        tabPanel("MFI Plate Plots", # this lets users download high resolution MFI 96-well plate plots for each plate faceted by antigen/antibody
+                        tabPanel("MFI Plate Plots", # this lets users download high resolution MFI 384-well plate plots for each plate faceted by antigen/antibody
                                  sidebarLayout(
                                    sidebarPanel(
                                      verticalLayout(
@@ -271,7 +271,7 @@ ui <- fluidPage(
                                        downloadButton("plateplotsaver_mfi", "Download MFI plate plots"))),
                                    mainPanel())), 
                         
-                        tabPanel("MFI Plate Heat Maps", # this lets users download high resolution MFI 96-well plate heat maps for each plate faceted by antigen/antibody
+                        tabPanel("MFI Plate Heat Maps", # this lets users download high resolution MFI 384-well plate heat maps for each plate faceted by antigen/antibody
                                  sidebarLayout(
                                    sidebarPanel(
                                      verticalLayout(
