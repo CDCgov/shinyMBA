@@ -25,11 +25,73 @@ library(furrr)
 library(lubridate)
 library(hablar)
 
+PLATE_ROWS <- LETTERS[1:16]
+PLATE_COLS <- 1:24
+PLATE_ROW_COUNT <- length(PLATE_ROWS)
+PLATE_COL_COUNT <- length(PLATE_COLS)
+PLATE_WELL_COUNT <- PLATE_ROW_COUNT * PLATE_COL_COUNT
+
 #plan(multicore) # Using multicore will greatly improve download speeds if using a Unix system with multiple CPU's
 plan(sequential) # Use sequential if running app on Windows or if multiple CPU's are not available 
 
 #### SERVER ####
 server <- function(input, output, session) {
+
+  safe_filename_component <- function(value) {
+    value <- paste(as.character(value), collapse = "_")
+    value <- gsub("[^A-Za-z0-9._-]+", "_", value)
+    value <- gsub("^[._-]+|[._-]+$", "", value)
+    if (!nzchar(value)) {
+      stop("A download filename component is empty after sanitization.")
+    }
+    value
+  }
+
+  original_file_prefix <- function(file_names) {
+    file_names <- unique(as.character(file_names))
+    file_names <- file_names[!is.na(file_names) & nzchar(file_names)]
+    if (!length(file_names)) {
+      stop("No original input filenames are available for the download.")
+    }
+
+    stems <- unique(vapply(
+      tools::file_path_sans_ext(basename(file_names)),
+      safe_filename_component,
+      character(1)
+    ))
+    prefix <- paste(stems, collapse = "_")
+    if (nchar(prefix) > 160) {
+      prefix <- paste0(substr(prefix, 1, 140), "_", length(stems), "_files")
+    }
+    prefix
+  }
+
+  download_filename <- function(suffix) {
+    paste(original_file_prefix(master_data()$file_name), suffix, sep = "_")
+  }
+
+  plot_download_filename <- function(plot, fallback_file_names, suffix = "") {
+    plot_data <- plot$data
+    file_names <- if (is.data.frame(plot_data) && "file_name" %in% names(plot_data)) {
+      plot_data$file_name
+    } else {
+      fallback_file_names
+    }
+    if (!any(!is.na(file_names) & nzchar(as.character(file_names)))) {
+      file_names <- fallback_file_names
+    }
+    plot_title <- safe_filename_component(plot$labels$title)
+    if (nchar(plot_title) > 80) {
+      plot_title <- substr(plot_title, 1, 80)
+    }
+    paste0(
+      original_file_prefix(file_names),
+      "_",
+      plot_title,
+      suffix,
+      ".png"
+    )
+  }
   
   #### DISPLAY MANIPULATION ####
   
@@ -230,10 +292,19 @@ server <- function(input, output, session) {
         merged$file_name <- input$file$name[n]
         
         colnames(merged) <- tolower(colnames(merged)) #change all column names to lowercase for easy concatenation
-        
+
+        plate_number <- str_match(merged$location, "\\((\\d+),")[, 2]
+        if (any(!is.na(plate_number))) {
+          merged$batch <- ifelse(
+            is.na(plate_number),
+            merged$batch,
+            paste(merged$batch, paste("Plate", plate_number), sep = " - ")
+          )
+        }
+
         merged$location <- str_replace(merged$location, "\\d+\\(\\d+,", "") %>% # cleaning up well location strings
           str_replace("\\)", "")
-        
+
         plate_list[[n]] <- merged # the cleaned xPONENT file is stored as an element in "plate_list"
         
       } else { # BPM data cleaning starts here
@@ -522,8 +593,18 @@ server <- function(input, output, session) {
     data1 <- map_dfr(input$prev_datasets$datapath, read.csv, # reads in previous shinyMBA datasets and merges them into a single dataset
                      check.names = FALSE)
 
-    data2 <- data1 %>% 
-      select(-(ut:over_ut)) %>%  #removing bead count dummy variables to make merging with individual xPONENT/BPM files easier
+    if (!"datetime" %in% names(data1)) {
+      validate(need(all(c("date", "time") %in% names(data1)),
+                    "For Append, upload a previous shinyMBA raw_data.csv from Raw_sum_data.zip. Upload xPONENT/BPM exports in the xPONENT/BPM file field instead."))
+      data1 <- data1 %>%
+        mutate(datetime = parse_date_time(
+          paste(as.character(date), as.character(time)),
+          orders = c("mdy HM", "dmy HM", "ymd HM", "mdy HMS", "dmy HMS", "ymd HMS")
+        ))
+    }
+
+    data2 <- data1 %>%
+      select(-any_of(c("ut", "lt", "under_ut", "under_lt", "over_ut"))) %>%  #removing bead count dummy variables to make merging with individual xPONENT/BPM files easier
       mutate(datetime = as_datetime(datetime),
              date = as.factor(date), # converting these variables to factors makes certain analyses easier to perform later
              sn = as.factor(sn),
@@ -1361,54 +1442,46 @@ server <- function(input, output, session) {
     merged2 
   })
   
-  plate_plot_data <- reactive({ #this reactive object will create a dataset that generates a 96-well plate template and then merge the user's uploaded xPONENT/BPM files based on which wells are present
+  plate_plot_data <- reactive({ # this creates a 384-well plate template and merges uploaded xPONENT/BPM data into it
     
-    ############################ 96-well plate template  ####################################
-    location <- c( "A1",  "A2",  "A3",  "A4",  "A5",  "A6",  "A7",  "A8",  "A9",  "A10", "A11", "A12", "B1",  "B2",  "B3",  "B4",  "B5",  "B6",  "B7", 
-                   "B8",  "B9",  "B10", "B11", "B12", "C1",  "C2",  "C3",  "C4",  "C5",  "C6",  "C7",  "C8",  "C9",  "C10", "C11", "C12", "D1",  "D2", 
-                   "D3",  "D4",  "D5",  "D6",  "D7",  "D8",  "D9",  "D10", "D11", "D12", "E1",  "E2",  "E3",  "E4",  "E5",  "E6",  "E7",  "E8",  "E9", 
-                   "E10", "E11", "E12", "F1",  "F2",  "F3",  "F4",  "F5",  "F6",  "F7",  "F8",  "F9",  "F10", "F11", "F12", "G1",  "G2",  "G3",  "G4", 
-                   "G5",  "G6",  "G7",  "G8",  "G9",  "G10", "G11", "G12", "H1",  "H2",  "H3",  "H4",  "H5",  "H6",  "H7",  "H8",  "H9",  "H10", "H11",
-                   "H12")
-    wellnum <- 1:96
-    
+    location <- paste0(rep(PLATE_ROWS, each = PLATE_COL_COUNT),
+                       rep(PLATE_COLS, times = PLATE_ROW_COUNT))
+    wellnum <- 1:PLATE_WELL_COUNT
     welltonum <- data.frame(location, wellnum, stringsAsFactors = FALSE)
+
+    cols <- rep(as.character(PLATE_COLS), times = PLATE_ROW_COUNT)
+    cols_n <- rep(PLATE_COLS, times = PLATE_ROW_COUNT)
+    rows <- rep(PLATE_ROWS, each = PLATE_COL_COUNT)
+    rows_n <- rep(seq_len(PLATE_ROW_COUNT), each = PLATE_COL_COUNT)
+
+    plate_format <- data.frame(rows, rows_n, cols, cols_n) %>%
+      mutate(cols = fct_relevel(cols, as.character(PLATE_COLS)))
     
-    #                                 #                                 #
-    
-    cols <- rep(c("1", "2", "3", "4", "5", "6", "7", "8", "9","10", "11", "12"), times = 8)
-    cols_n <- rep(1:12, times = 8)
-    rows <- rep(c("A","B", "C", "D", "E", "F", "G", "H"), each = 12)
-    rows_n <- rep(1:8, each = 12)
-    
-    plate_format <- data.frame(rows, rows_n, cols, cols_n) %>% 
-      mutate(cols = fct_relevel(cols, c("1", "2", "3", "4", "5", "6", "7", "8", "9","10", "11", "12"))) 
-    #############################################################################
-    
-    pdata1 <- all_plots_data() %>% 
-      left_join(welltonum, "location") %>% # joining the user's data to the 96-well template
+    pdata1 <- all_plots_data() %>%
+      mutate(location = toupper(str_trim(location))) %>%
+      left_join(welltonum, "location") %>% # joining the user's data to the 384-well template
       select(location, wellnum, everything())
 
-    pdata2 <- pdata1 %>% 
-      mutate(rows = as.factor(str_sub(location, 1,1)), # cleaning the row strings in the user's data
-             cols = fct_relevel(as.factor(str_sub(location, 2, 3)), # cleaning the column strings in the user's data
-                                c("1", "2", "3", "4", "5", "6", "7", "8", "9","10", "11", "12"))) %>% 
+    pdata2 <- pdata1 %>%
+      mutate(rows = as.factor(str_extract(location, "^[A-Z]+")),
+             cols = fct_relevel(as.factor(str_extract(location, "[0-9]+$")),
+                                as.character(PLATE_COLS))) %>%
       left_join(plate_format) %>% # joining the column and row formats to the user's cleaned up data
       select(location, rows, rows_n, cols, cols_n, wellnum, everything()) 
     
     pdata2
   })
   
-  display_plate_plot <- reactive({ # BEAD COUNT QC: this reactive function displays a  single plate+antigen/antibody combination 96-well plate plot in the app
+  display_plate_plot <- function(plate_batch) { # BEAD COUNT QC: displays a selected plate+antigen/antibody combination
     
     req(input$ab,
-        input$plates)
+        plate_batch)
     
     pdata1 <- plate_plot_data()
     
     pdata2 <- pdata1 %>% # prepping the data to be plotted
       filter(antigen == input$ab,
-             batch == input$plates) %>% 
+             batch == plate_batch) %>% 
       mutate(utlt2 = ifelse(utlt == paste("<", input$lthresh, "beads", sep = " "), # utlt2 will be used to label the legend
                             paste0(utlt, " ", "(", "n = ", sum(under_lt), ")"),
                             ifelse(
@@ -1418,19 +1491,19 @@ server <- function(input, output, session) {
     
     
    plot1 <- ggplot(pdata2, aes(x = cols_n, y = rows_n))+ # generating the display plot
-      geom_point(data=expand.grid(seq(1, 12), seq(1, 8)), aes(x=Var1, y=Var2), color = "grey50",
+      geom_point(data=expand.grid(seq(1, PLATE_COL_COUNT), seq(1, PLATE_ROW_COUNT)), aes(x=Var1, y=Var2), color = "grey50",
                  fill = "white", shape = 21, size = 12)+ 
       geom_point(aes(color = utlt2), 
                  size = 15, 
                  show.legend = TRUE)+ #show.legend = TRUE used to override missing factor level omission in the legend. 
       geom_text(aes(label = bead_count), size = 5)+
-      scale_y_reverse(breaks = seq(1, 8),
-                      limits = c(8.25, 0.75),
-                      labels = LETTERS[1:8])+
-      scale_x_continuous(breaks = seq(1, 12),
-                         limits = c(0.75, 12.25),
+      scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                      limits = c(PLATE_ROW_COUNT + 0.25, 0.75),
+                      labels = PLATE_ROWS)+
+      scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
+                         limits = c(0.75, PLATE_COL_COUNT + 0.25),
                          position = "top")+
-      labs(title = paste(input$plates, input$ab, sep = " "),
+      labs(title = paste(plate_batch, input$ab, sep = " "),
            x     = "",
            y     = "",
            color = "")+
@@ -1450,31 +1523,22 @@ server <- function(input, output, session) {
             axis.text = element_text(size = 14))
    
    plot1
-  })
+  }
   
-  display_qc_plot <- reactive({ #this reactive function generates the single bead fluctuation QC plot in the app
-    
-    req(input$plates, 
-        input$ab)
-    
+  display_qc_plot <- function(plate_batch) {
+    req(plate_batch, input$ab)
+
     if (input$utlt_platefail == "< Lower threshold"){
       bc_flag <- input$lthresh
     } else {
       bc_flag <- input$uthresh
     }
-    
-    data1 <- all_plots_data()
-    
-    data2 <- data1 %>% 
-      mutate(batch2 = as.character(batch)) %>% #,
-      group_by(batch) %>% 
-      nest()
-    
+
     pdata1 <- plate_plot_data() # reads in the merged dataset
     
     pdata2 <- pdata1 %>%
       mutate(status = ifelse(bead_count >= bc_flag, "Sufficient bead count", "Low bead count")) %>%
-      filter(batch == input$plates, 
+      filter(batch == plate_batch,
              antigen == input$ab) %>% 
       rename(`bead count` = bead_count)
     
@@ -1501,7 +1565,7 @@ server <- function(input, output, session) {
                  size = 2,
                  show.legend = TRUE)+ #show.legend = TRUE used to override missing factor level omission in the legend.
       scale_y_continuous(limits = c(0, NA))+
-      scale_x_continuous(breaks = c(1, 12, 24, 36, 48, 60, 72, 84, 96))+
+      scale_x_continuous(breaks = seq(1, PLATE_WELL_COUNT, by = PLATE_COL_COUNT))+
       labs(x = "Well order",
            y = "Bead count",
            color = "",
@@ -1513,34 +1577,34 @@ server <- function(input, output, session) {
             panel.border = element_rect(color = "black", fill = NA))
     
     ggplotly(plot1, tooltip = c("label", "y")) # ggplot converted to plotly format
-  })
+  }
   
-  display_plate_plot_mfi <- reactive({ # MFI QC: this reactive function displays the single plate+antigen/antibody 96-well plate plot in the app
+  display_plate_plot_mfi <- function(plate_batch) { # MFI QC: displays a selected plate+antigen/antibody combination
     
     req(input$ab,
-        input$plates)
+        plate_batch)
     
     pdata1 <- plate_plot_data()
     
     pdata2 <- pdata1 %>% 
       filter(antigen == input$ab,
-             batch == input$plates) %>% 
+             batch == plate_batch) %>% 
       mutate(net_mfi = prettyNum(round(net_mfi, 0), big.mark = ",")) # formatting the net_mfi values to display with comma separators 
     
     ggplot(pdata2, aes(x = cols_n, y = rows_n))+ # generating the display plot
-      geom_point(data=expand.grid(seq(1, 12), seq(1, 8)), aes(x=Var1, y=Var2), color = "grey50",
+      geom_point(data=expand.grid(seq(1, PLATE_COL_COUNT), seq(1, PLATE_ROW_COUNT)), aes(x=Var1, y=Var2), color = "grey50",
                  fill = "white", shape = 21, size = 12)+
       geom_point(aes(color = mfi_well_status), 
                  size = 15,
                  show.legend = TRUE)+ #show.legend = TRUE used to override missing factor level omission in the legend.
       geom_text(aes(label = net_mfi), size = 4)+
-      scale_y_reverse(breaks = seq(1, 8),
-                      limits = c(8.25, 0.75),
-                      labels = LETTERS[1:8])+
-      scale_x_continuous(breaks = seq(1, 12),
-                         limits = c(0.75, 12.25),
+      scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                      limits = c(PLATE_ROW_COUNT + 0.25, 0.75),
+                      labels = PLATE_ROWS)+
+      scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
+                         limits = c(0.75, PLATE_COL_COUNT + 0.25),
                          position = "top")+
-      labs(title = paste(input$plates, input$ab, sep = " "),
+      labs(title = paste(plate_batch, input$ab, sep = " "),
            x     = "",
            y     = "",
            color = "Well Status")+
@@ -1554,18 +1618,18 @@ server <- function(input, output, session) {
             strip.text.x = element_text(size = 16),
             axis.title = element_text(size = 16),
             axis.text = element_text(size = 14))
-  })
+  }
   
-  display_mfi_heatmap <- reactive({ # MFI QC: this reactive function displays the single plate+antigen/antibody heat map plate plot in the app
+  display_mfi_heatmap <- function(plate_batch) { # MFI QC: displays a selected plate+antigen/antibody heat map
     
     req(input$ab,
-        input$plates)
+        plate_batch)
     
     pdata1 <- plate_plot_data()
     
     pdata2 <- pdata1 %>% 
       filter(antigen == input$ab,
-             batch == input$plates) %>% 
+             batch == plate_batch) %>% 
       mutate(median_fi2 = prettyNum(round(median_fi, 0), big.mark = ","), # formatting the net_mfi values to display with comma separators
              z_score = scale(net_mfi),
              log_mfi = log10(median_fi))  
@@ -1573,11 +1637,11 @@ server <- function(input, output, session) {
    plot1 <- ggplot(pdata2, aes(x = cols_n, y = rows_n, fill = log_mfi))+ # generating the display plot
      geom_tile(color = "black")+
      geom_text(aes(label = median_fi2), size = 4)+
-     scale_y_reverse(breaks = seq(1, 8),
-                     labels = LETTERS[1:8])+
-     scale_x_continuous(breaks = seq(1, 12),
+     scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                     labels = PLATE_ROWS)+
+     scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
                         position = "top")+
-     labs(title = paste(input$plates, input$ab, sep = " "),
+     labs(title = paste(plate_batch, input$ab, sep = " "),
           x     = "",
           y     = "",
           fill = "log(MFI)")+
@@ -1598,10 +1662,9 @@ server <- function(input, output, session) {
      guides(fill = guide_legend(override.aes = list(size = 10)))
    
    plot1
-    
-  })
+  }
   
-  all_plate_plots <- reactive({ # BEAD COUNT QC: this reactive function creates a list containing all of the 96-well plate layout plots for each plate faceted by antigen
+  all_plate_plots <- reactive({ # BEAD COUNT QC: this reactive function creates a list containing all of the 384-well plate layout plots for each plate faceted by antigen
     
     data1 <- plate_plot_data()
     
@@ -1619,17 +1682,17 @@ server <- function(input, output, session) {
       
       b1_plot <- ggplot(fdata1, aes(x = cols_n, y = rows_n))+
         facet_wrap(.~antigen, drop = TRUE)+ # faceting the batch plots by antigen and dropping any antigen levels that are not present in the batch
-        geom_point(data=expand.grid(seq(1, 12), seq(1, 8)), aes(x=Var1, y=Var2), color = "grey50",
+        geom_point(data=expand.grid(seq(1, PLATE_COL_COUNT), seq(1, PLATE_ROW_COUNT)), aes(x=Var1, y=Var2), color = "grey50",
                    fill = "white", shape = 21, size = 4)+ #5 4 3
         geom_point(aes(color = utlt), 
                    size = 7.5,
                    show.legend = TRUE)+ #show.legend = TRUE used to override missing factor level omission in the legend.
         geom_text(aes(label = bead_count), size = 2.5)+ #3
-        scale_y_reverse(breaks = seq(1, 8),
-                        limits = c(8.25, 0.75),
-                        labels = LETTERS[1:8])+
-        scale_x_continuous(breaks = seq(1, 12),
-                           limits = c(0.75, 12.25),
+        scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                        limits = c(PLATE_ROW_COUNT + 0.25, 0.75),
+                        labels = PLATE_ROWS)+
+        scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
+                           limits = c(0.75, PLATE_COL_COUNT + 0.25),
                            position = "top")+
         labs(title = paste(batch_name, "Bead Count"),
              x     = "",
@@ -1721,7 +1784,7 @@ server <- function(input, output, session) {
     data3
   })
   
-  all_plate_plots_mfi <- reactive({ # MFI QC: this reactive function creates a list containing all of the 96-well plate layout plots for each plate faceted by antigen
+  all_plate_plots_mfi <- reactive({ # MFI QC: this reactive function creates a list containing all of the 384-well plate layout plots for each plate faceted by antigen
     
     # IDENTICAL TO all_plate_plots PROCEDURE EXCEPT MFI PLATE PLOTS ARE CREATED INSTEAD OF BEAD COUNT #
     
@@ -1742,17 +1805,17 @@ server <- function(input, output, session) {
       
       plot1 <- ggplot(fdata1, aes(x = cols_n, y = rows_n))+
         facet_wrap(.~antigen, drop = TRUE)+
-        geom_point(data=expand.grid(seq(1, 12), seq(1, 8)), aes(x=Var1, y=Var2), color = "grey50",
+        geom_point(data=expand.grid(seq(1, PLATE_COL_COUNT), seq(1, PLATE_ROW_COUNT)), aes(x=Var1, y=Var2), color = "grey50",
                    fill = "white", shape = 21, size = 4) +
         geom_point(aes(color = mfi_well_status), 
                    size = 7.5,
                    show.legend = TRUE)+ #show.legend = TRUE used to override missing factor level omission in the legend.
         geom_text(aes(label = net_mfi), size = 1.5)+
-        scale_y_reverse(breaks = seq(1, 8),
-                        limits = c(8.25, 0.75),
-                        labels = LETTERS[1:8])+
-        scale_x_continuous(breaks = seq(1, 12),
-                           limits = c(0.75, 12.25),
+        scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                        limits = c(PLATE_ROW_COUNT + 0.25, 0.75),
+                        labels = PLATE_ROWS)+
+        scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
+                           limits = c(0.75, PLATE_COL_COUNT + 0.25),
                            position = "top")+
         labs(title = paste(batch_name, "MFI"),
              x     = "",
@@ -1802,9 +1865,9 @@ server <- function(input, output, session) {
         facet_wrap(.~antigen, drop = TRUE)+
         geom_tile(color = "black")+
         geom_text(aes(label = median_fi2), size = 2)+
-        scale_y_reverse(breaks = seq(1, 8),
-                        labels = LETTERS[1:8])+
-        scale_x_continuous(breaks = seq(1, 12),
+        scale_y_reverse(breaks = seq(1, PLATE_ROW_COUNT),
+                        labels = PLATE_ROWS)+
+        scale_x_continuous(breaks = seq(1, PLATE_COL_COUNT),
                            position = "top")+
         labs(title = paste(batch_name, "MFI Heat Maps"),
              x     = "",
@@ -2335,19 +2398,79 @@ server <- function(input, output, session) {
   #### DISPLAY OUTPUTS ####
   
   ## MODULE: QC Plots ##
-  output$plateplot <- renderPlot({display_plate_plot()}) # this tells shiny what to use for the displaying the bead count 96-well plate plot
-  
-  output$plateplot_mfi <- renderPlot({# this tells shiny what to use for the displaying the MFI 96-well plate plot
-    
-    if (input$mfi_plot_switch == "Background/Warning"){
-      display_plate_plot_mfi()
-    } else {
-      display_mfi_heatmap()
+  output$bead_plate_tabs <- renderUI({
+    batches <- batch_names()
+    req(length(batches) > 0)
+
+    tabs <- lapply(seq_along(batches), function(i) {
+      output_id <- paste0("plateplot_", i)
+      tabPanel(
+        title = batches[[i]],
+        value = batches[[i]],
+        plotOutput(output_id, height = "600px") %>% withSpinner()
+      )
+    })
+
+    do.call(tabsetPanel, c(list(id = "bead_plate_tabs"), tabs))
+  })
+
+  output$mfi_plate_tabs <- renderUI({
+    batches <- batch_names()
+    req(length(batches) > 0)
+
+    tabs <- lapply(seq_along(batches), function(i) {
+      output_id <- paste0("plateplot_mfi_", i)
+      tabPanel(
+        title = batches[[i]],
+        value = batches[[i]],
+        plotOutput(output_id, height = "600px") %>% withSpinner()
+      )
+    })
+
+    do.call(tabsetPanel, c(list(id = "mfi_plate_tabs"), tabs))
+  })
+
+  output$qc_plot_tabs <- renderUI({
+    batches <- batch_names()
+    req(length(batches) > 0)
+
+    tabs <- lapply(seq_along(batches), function(i) {
+      output_id <- paste0("qcplot_", i)
+      tabPanel(
+        title = batches[[i]],
+        value = batches[[i]],
+        plotlyOutput(output_id, height = "500px") %>% withSpinner()
+      )
+    })
+
+    do.call(tabsetPanel, c(list(id = "qc_plot_tabs"), tabs))
+  })
+
+  observe({
+    batches <- batch_names()
+
+    for (i in seq_along(batches)) {
+      local({
+        batch <- batches[[i]]
+
+        output[[paste0("plateplot_", i)]] <- renderPlot({
+          display_plate_plot(batch)
+        })
+
+        output[[paste0("qcplot_", i)]] <- renderPlotly({
+          display_qc_plot(batch)
+        })
+
+        output[[paste0("plateplot_mfi_", i)]] <- renderPlot({
+          if (input$mfi_plot_switch == "Background/Warning") {
+            display_plate_plot_mfi(batch)
+          } else {
+            display_mfi_heatmap(batch)
+          }
+        })
+      })
     }
-    
-    }) 
-  
-  output$qcplot <- renderPlotly({display_qc_plot()}) # this tells shiny what to use for the displaying the bead count fluctuation plot
+  })
   
   output$bc_repeats <- renderDataTable({ # this tells shiny what to use for displaying the bead count well failure summary table
     
@@ -2545,25 +2668,28 @@ server <- function(input, output, session) {
       
       # raw data (long format) compiling #
       data1 <- as.data.frame(raw_data())
+      source_prefix <- original_file_prefix(data1$file_name)
+      raw_data_file <- file.path(tempdir(), paste0(source_prefix, "_raw_data.csv"))
       
       fwrite(data1,
-             file = paste0(tempdir(), "/", "raw_data.csv"),
+             file = raw_data_file,
              row.names = FALSE)#,
       
       zipr(zipfile = paste0(tempdir(), "/", "raw_sum_data.zip"), # creates a zip folder to store the output
-           files = paste0(tempdir(), "/", "raw_data.csv"))
+           files = raw_data_file)
       
       
       # raw data (wide format) compiling #
       
       data2 <- as.data.frame(raw_data_wide()) # wide format merged data
+      raw_data_wide_file <- file.path(tempdir(), paste0(source_prefix, "_raw_data_wide.csv"))
       
       fwrite(data2, 
-             file = paste0(tempdir(), "/", "raw_data_wide.csv"),
+             file = raw_data_wide_file,
              row.names = FALSE)
       
       zipr_append(zipfile = paste0(tempdir(), "/", "raw_sum_data.zip"), # adds the wide format data to the zip folder
-                  files = paste0(tempdir(), "/", "raw_data_wide.csv"))
+                  files = raw_data_wide_file)
       
       # summary data compiling #
       
@@ -2593,13 +2719,13 @@ server <- function(input, output, session) {
       
       
       saveWorkbook(output_workbook, 
-                   file = paste0(tempdir(), "/", "summary_results.xlsx"),
+                   file = file.path(tempdir(), paste0(source_prefix, "_summary_results.xlsx")),
                    overwrite = TRUE) # returns the saved workbook
       
       incProgress(amount = 1/5, detail = "Finalizing...") # updates the download progress bar when finished
       
       zipr_append(zipfile = paste0(tempdir(), "/", "raw_sum_data.zip"), # adds the summary results .xlsx file to the zip folder
-                  files = paste0(tempdir(), "/", "summary_results.xlsx"))
+                  files = file.path(tempdir(), paste0(source_prefix, "_summary_results.xlsx")))
 
       # shinyalert(title = "Done!",
       #            text = "Datasets are now ready to be downloaded.",
@@ -2623,7 +2749,7 @@ server <- function(input, output, session) {
   })
   
   output$saver <- downloadHandler( # this tells the app what to do when the "saver" download button is clicked
-    filename = "Raw_sum_data.zip",# default file name
+    filename = function() download_filename("Raw_sum_data.zip"),
     content = function(file){ # this tells the app how to save the raw data output
       
       file.copy(paste0(tempdir(), "/", "raw_sum_data.zip"), file) # returns the zip folder containing the merged and summary datasets to the user
@@ -2650,12 +2776,13 @@ server <- function(input, output, session) {
     withProgress(message = "Assembling Bead QC plots", value = 0, {
       
       data1 <- all_qc_plots()
+      source_file_names <- master_data()$file_name
       
       dir.create(temp <- tempfile()) # creates a new temporary directory where the plots will be stored
       
       saver <- function(df){ # function that will be run in parallel to save the high resolution plots
         
-        ggsave(paste0(df$labels$title, ".png"), path = temp, plot = df, 
+        ggsave(plot_download_filename(df, source_file_names), path = temp, plot = df, 
                width = ifelse(length(unique(df$data$antigen)) > 6, 26, 10.6), #specifying plot sizes based on the number of panels
                height = ifelse(length(unique(df$data$antigen)) > 6, 18, 6),
                units = "in",
@@ -2693,14 +2820,14 @@ server <- function(input, output, session) {
   })
   
   output$bqcplots <- downloadHandler(
-    filename = "Bead-QC-plots.zip",
+    filename = function() download_filename("Bead-QC-plots.zip"),
     content = function(file){
       
       file.copy(paste(tempdir(), "/", "Bead QC plots.zip", sep = ""), file) # returns the zip folder containing the QC plots to the user
     }
   )
   
-    ## Bead count 96-well plate plots ##
+    ## Bead count 384-well plate plots ##
           # See the "Bead count fluctuation plots" section for code explanations #
   observeEvent(input$action2, {
     
@@ -2722,12 +2849,13 @@ server <- function(input, output, session) {
     withProgress(message = "Assembling Bead Plate plots", value = 0, {
       
       data1 <- all_plate_plots()
+      source_file_names <- master_data()$file_name
       
       dir.create(temp <- tempfile())
       
       saver <- function(df){
         
-        ggsave(paste0(df$labels$title, " plate", ".png"), path = temp, plot = df, 
+        ggsave(plot_download_filename(df, source_file_names, suffix = "_plate"), path = temp, plot = df, 
                width = ifelse(length(unique(df$data$antigen)) > 6, 26, 10.6), 
                height = ifelse(length(unique(df$data$antigen)) > 6, 18, 6),
                device = "png")
@@ -2765,14 +2893,14 @@ server <- function(input, output, session) {
   
   
   output$plateplotsaver <- downloadHandler( # this tells the app what to do when the "plateplotsaver" download button is clicked
-    filename = "Bead-QC-plate-plots.zip", #default file name
+    filename = function() download_filename("Bead-QC-plate-plots.zip"), #default file name
     content = function(file){
       
       file.copy(paste(tempdir(), "/", "Bead QC plate plots.zip", sep = ""), file)
     }
   )
   
-    ## MFI 96-well plate plots ##
+    ## MFI 384-well plate plots ##
           # See the "Bead count fluctuation plots" section for code explanations #
   observeEvent(input$action5, {
     
@@ -2794,12 +2922,13 @@ server <- function(input, output, session) {
     withProgress(message = "Assembling MFI Plate plots", value = 0, {
       
       data1 <- all_plate_plots_mfi()
+      source_file_names <- master_data()$file_name
       
       dir.create(temp <- tempfile())
       
       saver <- function(df){
         
-        ggsave(paste0(df$labels$title, " plate", ".png"), path = temp, plot = df, 
+        ggsave(plot_download_filename(df, source_file_names, suffix = "_plate"), path = temp, plot = df, 
                width = ifelse(length(unique(df$data$antigen)) > 6, 26, 10.6), 
                height = ifelse(length(unique(df$data$antigen)) > 6, 18, 6),  
                device = "png")
@@ -2837,7 +2966,7 @@ server <- function(input, output, session) {
   })
   
   output$plateplotsaver_mfi <- downloadHandler( # this tells the app what to do when the "plateplotsaver" download button is clicked
-    filename = "MFI-QC-plate-plots.zip", #default file name
+    filename = function() download_filename("MFI-QC-plate-plots.zip"), #default file name
     content = function(file){# this tells the app how to assemble the plots
       
       file.copy(paste(tempdir(), "/", "MFI QC plate plots.zip", sep = ""), file)
@@ -2865,12 +2994,13 @@ server <- function(input, output, session) {
     withProgress(message = "Assembling MFI Heat Maps", value = 0, {
       
       data1 <- all_mfi_heatmaps()
+      source_file_names <- master_data()$file_name
       
       dir.create(temp <- tempfile())
       
       saver <- function(df){
         
-        ggsave(paste0(df$labels$title, " plate", ".png"), path = temp, plot = df, 
+        ggsave(plot_download_filename(df, source_file_names, suffix = "_plate"), path = temp, plot = df, 
                width = ifelse(length(unique(df$data$antigen)) > 6, 32, 12.5), 
                height = ifelse(length(unique(df$data$antigen)) > 6, 18, 6), 
                device = "png")
@@ -2908,7 +3038,7 @@ server <- function(input, output, session) {
   })
   
   output$heatmapsaver_mfi <- downloadHandler( # this tells the app what to do when the "plateplotsaver" download button is clicked
-    filename = "MFI-Heat-Maps.zip",#.xlsx",#function(){"Bead QC plate plots.xlsx"}, #default file name
+    filename = function() download_filename("MFI-Heat-Maps.zip"),#.xlsx",#function(){"Bead QC plate plots.xlsx"}, #default file name
     content = function(file){# this tells the app how to assemble the plots
       
       file.copy(paste(tempdir(), "/", "MFI Heat Maps.zip", sep = ""), file)
@@ -2936,12 +3066,13 @@ server <- function(input, output, session) {
       disable("ljsaver")
       
       data1 <- all_lj_plots()
+      source_file_names <- master_data()$file_name
       
       dir.create(temp <- tempfile())
       
       saver <- function(df){
         
-        ggsave(paste0(df$labels$title, ".png"), path = temp, plot = df, 
+        ggsave(plot_download_filename(df, source_file_names), path = temp, plot = df, 
                width = 24, 
                height = 18, 
                device = "png")
@@ -2985,7 +3116,7 @@ server <- function(input, output, session) {
   })
   
   output$ljsaver <- downloadHandler(
-    filename = "control_tracking_plots.zip",
+    filename = function() download_filename("control_tracking_plots.zip"),
     content = function(file){
       file.copy(paste0(tempdir(), "/", "Control tracking plots.zip"), file)
     }
@@ -3019,56 +3150,57 @@ server <- function(input, output, session) {
       
       incProgress(amount = 1/3, detail = "Assembling Nelson rules summary table...")
       
+      source_prefix <- original_file_prefix(master_data()$file_name)
       fwrite(as.data.table(nelson_summary()), 
-             file = paste0(tempdir(), "/", "nelson_summary.csv"),
+             file = file.path(tempdir(), paste0(source_prefix, "_nelson_summary.csv")),
              row.names = FALSE)#,
       
       
       zipr(zipfile = paste0(tempdir(), "/", "control_tracking_summary.zip"),
-           files = paste0(tempdir(), "/", "nelson_summary.csv"))
+           files = file.path(tempdir(), paste0(source_prefix, "_nelson_summary.csv")))
       
       incProgress(amount = 1/3, detail = "Assembling 2CL-3CL summary table...")
       ###
       
       fwrite(as.data.table(nelson_summary_small()), 
-             file = paste0(tempdir(), "/", "nelson_repeat_summary.csv"),
+             file = file.path(tempdir(), paste0(source_prefix, "_nelson_repeat_summary.csv")),
              row.names = FALSE)#,
       
       
       zipr_append(zipfile = paste0(tempdir(), "/", "control_tracking_summary.zip"),
-           files = paste0(tempdir(), "/", "nelson_repeat_summary.csv"))
+           files = file.path(tempdir(), paste0(source_prefix, "_nelson_repeat_summary.csv")))
       
       ###
     
       fwrite(as.data.table(cl23_summary()), 
-             file = paste0(tempdir(), "/", "2cl_3cl_summary.csv"),
+             file = file.path(tempdir(), paste0(source_prefix, "_2cl_3cl_summary.csv")),
              row.names = FALSE)
       
       
       zipr_append(zipfile = paste0(tempdir(), "/", "control_tracking_summary.zip"),
-                  files = paste0(tempdir(), "/", "2cl_3cl_summary.csv"))
+                  files = file.path(tempdir(), paste0(source_prefix, "_2cl_3cl_summary.csv")))
       
       ###
       
       fwrite(as.data.table(cl23_summary_small()), 
-             file = paste0(tempdir(), "/", "2cl_3cl_repeat_summary.csv"),
+             file = file.path(tempdir(), paste0(source_prefix, "_2cl_3cl_repeat_summary.csv")),
              row.names = FALSE)#,
       
       
       zipr_append(zipfile = paste0(tempdir(), "/", "control_tracking_summary.zip"),
-           files = paste0(tempdir(), "/", "2cl_3cl_repeat_summary.csv"))
+           files = file.path(tempdir(), paste0(source_prefix, "_2cl_3cl_repeat_summary.csv")))
       
       ###
       
       if (input$chart_type == "Moving Range"){
         
         fwrite(as.data.table(mr_summary_small()), 
-               file = paste0(tempdir(), "/", "mr_repeat_summary.csv"),
+               file = file.path(tempdir(), paste0(source_prefix, "_mr_repeat_summary.csv")),
                row.names = FALSE)#,
         
         
         zipr_append(zipfile = paste0(tempdir(), "/", "control_tracking_summary.zip"),
-                    files = paste0(tempdir(), "/", "mr_repeat_summary.csv"))
+                    files = file.path(tempdir(), paste0(source_prefix, "_mr_repeat_summary.csv")))
       }
       
       ###
@@ -3097,7 +3229,7 @@ server <- function(input, output, session) {
   })
   
   output$lj_summary_saver <- downloadHandler( # this tells the app what to do when the "lj_summary_saver" download button is clicked
-    filename = "control tracking summary results.zip",# default file name
+    filename = function() download_filename("control_tracking_summary_results.zip"),# default file name
     content = function(file){ # this tells the app how to save the raw data output
       file.copy(paste0(tempdir(), "/", "control_tracking_summary.zip"), file)
     })
